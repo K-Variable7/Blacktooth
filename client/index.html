@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Blacktooth Terminal</title>
+    <style>
+        :root { --term-green: #0f0; --term-bg: #000; }
+        body { background: var(--term-bg); color: var(--term-green); font-family: 'Courier New', monospace; padding: 20px; overflow-x: hidden; }
+        button { background: transparent; border: 1px solid var(--term-green); color: var(--term-green); padding: 10px; cursor: pointer; margin-right: 10px; margin-bottom: 10px; }
+        button:hover { background: rgba(0, 255, 0, 0.1); }
+        #log { border: 1px solid #333; height: 300px; overflow-y: scroll; padding: 10px; margin-top: 20px; white-space: pre-wrap; position: relative; z-index: 10; background: rgba(0,0,0,0.8); }
+        .status { color: #666; }
+        #matrix-canvas { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 0; opacity: 0.1; pointer-events: none; }
+        
+        /* Chat & File UI */
+        .msg-bubble { margin: 5px 0; padding: 5px 10px; border-left: 2px solid var(--term-green); }
+        .msg-remote { border-color: #0ff; color: #0ff; }
+        .msg-file { border-color: #ff0; color: #ff0; cursor: pointer; }
+        
+        /* Typing Cursor */
+        .typing-cursor::after { content: '█'; animation: blink 1s step-end infinite; margin-left: 5px; }
+        @keyframes blink { 50% { opacity: 0; } }
+
+        /* Identity Canvas */
+        #identity-canvas { border: 1px solid #333; margin-left: 10px; background: #000; vertical-align: middle; }
+    </style>
+</head>
+<body>
+    <canvas id="matrix-canvas"></canvas>
+    <div style="position: relative; z-index: 10;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+            <div>
+                <h1>🦷 Blacktooth <span style="font-size:0.5em; color:#666;">v0.3</span></h1>
+                <p>Serverless WebRTC Signaling via BLE</p>
+            </div>
+            <canvas id="identity-canvas" width="60" height="60" title="Connection Fingerprint"></canvas>
+        </div>
+        
+        <div id="controls">
+            <button onclick="connectDongle()">1. Connect Dongle (BLE)</button>
+            <button onclick="createOffer()" disabled id="btn_offer">2. Create Offer</button>
+            <button onclick="scanForAnswer()" disabled id="btn_scan">3. Scan for Answer</button>
+            <button onclick="toggleVoice()" id="btn_voice" style="border-color: #0ff; color: #0ff;">🎤 Enable Voice (Click First)</button>
+        </div>
+
+        <div id="manual-controls" style="margin-top: 20px; border-top: 1px solid #333; padding-top: 10px;">
+            <h3>🛠️ Manual Mode (No Dongle)</h3>
+            <p style="font-size: 0.8em; color: #888;">Copy/Paste the JSON codes between two devices if you don't have the ESP32s yet.</p>
+            <button onclick="createOffer(true)">A. Generate Offer</button>
+            <br><br>
+            <textarea id="manual_input" placeholder="Paste Offer or Answer JSON here..." style="width:100%; height:80px; background:#111; color:#0f0; border:1px solid #333; font-family: monospace;"></textarea>
+            <br>
+            <button onclick="processManualSDP()">B. Process Pasted Code</button>
+        </div>
+
+        <div id="log"></div>
+
+        <div id="chat-controls" style="margin-top: 20px; display:none; border-top: 1px solid #333; padding-top: 10px;">
+            <div style="display: flex; gap: 10px; margin-bottom: 10px;">
+                <input type="text" id="msgInput" placeholder="Type a message..." style="flex-grow: 1; background: transparent; border: 1px solid var(--term-green); color: var(--term-green); padding: 10px; font-family: 'Courier New', monospace;">
+                <button onclick="sendMessage()">Send</button>
+            </div>
+            
+            <div style="display: flex; gap: 10px;">
+                <button onclick="document.getElementById('fileInput').click()">📁 Send File</button>
+            </div>
+            <input type="file" id="fileInput" style="display: none;" onchange="sendFile()">
+            <audio id="remoteAudio" autoplay></audio>
+        </div>
+    </div>
+
+    <script>
+        // --- Matrix Rain Effect ---
+        const canvas = document.getElementById('matrix-canvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        const chars = '0101010101010101'; // Binary rain
+        const drops = Array(Math.floor(canvas.width / 20)).fill(1);
+        
+        function drawMatrix() {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.05)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#0f0';
+            ctx.font = '15px monospace';
+            for (let i = 0; i < drops.length; i++) {
+                const text = chars[Math.floor(Math.random() * chars.length)];
+                ctx.fillText(text, i * 20, drops[i] * 20);
+                if (drops[i] * 20 > canvas.height && Math.random() > 0.975) drops[i] = 0;
+                drops[i]++;
+            }
+            requestAnimationFrame(drawMatrix);
+        }
+        drawMatrix(); // Start immediately for vibes
+
+        // UUIDs for the ESP32 Service (Must match Firmware)
+        const SERVICE_UUID = '4fafc201-1fb5-459e-8fcc-c5c9c331914b';
+        const CHARACTERISTIC_UUID = 'beb5483e-36e1-4688-b7f5-ea07361b26a8';
+
+        let device, server, service, characteristic;
+        let peerConnection;
+        let activeDataChannel;
+        let localStream;
+        const config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+
+        // --- Sound FX (Web Audio API) ---
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        
+        const SFX = {
+            playTone: (freq, type, duration) => {
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = type;
+                osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+                gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start();
+                osc.stop(audioCtx.currentTime + duration);
+            },
+            key: () => SFX.playTone(800 + Math.random()*200, 'square', 0.05),
+            connect: () => {
+                SFX.playTone(440, 'sine', 0.1);
+                setTimeout(() => SFX.playTone(880, 'sine', 0.1), 100);
+                setTimeout(() => SFX.playTone(1760, 'square', 0.3), 200);
+            },
+            msg: () => SFX.playTone(1200, 'triangle', 0.1)
+        };
+
+        // --- Typing Effect Log ---
+        const logQueue = [];
+        let isTyping = false;
+
+        function log(msg, isHtml = false) {
+            logQueue.push({ msg, isHtml, time: new Date().toLocaleTimeString() });
+            if (!isTyping) processLogQueue();
+        }
+
+        async function processLogQueue() {
+            if (logQueue.length === 0) {
+                isTyping = false;
+                return;
+            }
+            isTyping = true;
+            const { msg, isHtml, time } = logQueue.shift();
+            const box = document.getElementById('log');
+            
+            const line = document.createElement('div');
+            line.style.marginBottom = "5px";
+            const timestamp = document.createElement('span');
+            timestamp.style.color = "#666";
+            timestamp.textContent = `[${time}] `;
+            line.appendChild(timestamp);
+            
+            const contentSpan = document.createElement('span');
+            line.appendChild(contentSpan);
+            box.appendChild(line);
+            box.scrollTop = box.scrollHeight;
+
+            if (isHtml) {
+                contentSpan.innerHTML = msg;
+                SFX.msg(); // Ping for HTML/System messages
+                await new Promise(r => setTimeout(r, 100));
+            } else {
+                contentSpan.classList.add('typing-cursor');
+                for (let i = 0; i < msg.length; i++) {
+                    contentSpan.textContent += msg[i];
+                    if (i % 2 === 0) SFX.key(); // Sound every other char
+                    await new Promise(r => setTimeout(r, 10)); // Typing speed
+                    box.scrollTop = box.scrollHeight;
+                }
+                contentSpan.classList.remove('typing-cursor');
+            }
+            
+            processLogQueue();
+        }
+
+        // --- Identity Hashing ---
+        function generateFingerprint(sdp) {
+            const canvas = document.getElementById('identity-canvas');
+            const ctx = canvas.getContext('2d');
+            let hash = 0;
+            for (let i = 0; i < sdp.length; i++) {
+                hash = ((hash << 5) - hash) + sdp.charCodeAt(i);
+                hash |= 0;
+            }
+            
+            // Seeded randomish
+            const rng = () => {
+                var t = hash += 0x6D2B79F5;
+                t = Math.imul(t ^ t >>> 15, t | 1);
+                t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+                return ((t ^ t >>> 14) >>> 0) / 4294967296;
+            }
+
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, 60, 60);
+            
+            // Draw Glitch Art
+            for(let i=0; i<10; i++) {
+                ctx.fillStyle = `hsl(${rng() * 360}, 100%, 50%)`;
+                ctx.fillRect(rng() * 60, rng() * 60, rng() * 30, rng() * 5);
+            }
+            
+            log("🆔 Identity Fingerprint Generated.", true);
+        }
+
+        async function connectDongle() {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            try {
+                log("Requesting Bluetooth Device...");
+                device = await navigator.bluetooth.requestDevice({
+                    filters: [{ name: 'Blacktooth-Dongle' }],
+                    optionalServices: [SERVICE_UUID]
+                });
+// ... existing code ...
+
+                log("Connecting to GATT Server...");
+                server = await device.gatt.connect();
+                
+                log("Getting Service...");
+                service = await server.getPrimaryService(SERVICE_UUID);
+                
+                log("Getting Characteristic...");
+                characteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
+
+                log("✅ Connected to Blacktooth Dongle!");
+                document.getElementById('btn_offer').disabled = false;
+                document.getElementById('btn_scan').disabled = false;
+
+                // Listen for incoming data (Answers)
+                await characteristic.startNotifications();
+                characteristic.addEventListener('characteristicvaluechanged', handleBleData);
+
+            } catch (error) {
+                log("❌ Error: " + error);
+            }
+        }
+
+        async function createOffer(isManual = false) {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            log("Creating WebRTC Offer...");
+            peerConnection = new RTCPeerConnection(config);
+            
+            // Add Local Stream if Voice is enabled
+            if (localStream) {
+                localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
+                log("🎤 Added Voice Tracks to Offer.");
+            }
+            
+            // Create Data Channel
+            const dataChannel = peerConnection.createDataChannel("cosmic-channel");
+            setupDataChannel(dataChannel);
+
+            peerConnection.ontrack = handleTrack;
+            peerConnection.onicecandidate = event => {
+                if (event.candidate) {
+                    log("Found candidate: " + event.candidate.type);
+                }
+                if (!event.candidate) {
+                    // Gathering complete
+                    const payload = JSON.stringify(peerConnection.localDescription);
+                    generateFingerprint(payload); // Generate Art from Offer
+                    
+                    if (isManual) {
+                        log("📝 MANUAL OFFER GENERATED (Copy this):", true);
+                        log(payload); // Type out the payload? Or maybe just show it. It's long.
+                        // Let's type it out for effect, it looks cool.
+                        document.getElementById('manual_input').value = payload;
+                    } else {
+                        log(`Generated Offer (${payload.length} bytes). Sending to Dongle...`);
+                        sendToDongle(payload);
+                    }
+                }
+            };
+
+            const offer = await peerConnection.createOffer();
+            await peerConnection.setLocalDescription(offer);
+            log("Local Description set. Waiting for ICE candidates...");
+        }
+
+        async function processManualSDP() {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const input = document.getElementById('manual_input').value;
+            if (!input) return log("❌ No input provided.");
+            
+            try {
+                const remoteSdp = JSON.parse(input);
+                generateFingerprint(input); // Generate Art from Remote SDP
+                
+                if (remoteSdp.type === 'offer') {
+                    log("📝 Processing Manual Offer...");
+                    if (!peerConnection) {
+                        peerConnection = new RTCPeerConnection(config);
+                        
+                        // Add Local Stream if Voice is enabled (Answerer side)
+                        if (localStream) {
+                            localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
+                            log("🎤 Added Voice Tracks to Answer.");
+                        }
+
+                        peerConnection.ondatachannel = (event) => {
+                            setupDataChannel(event.channel);
+                        };
+                        peerConnection.ontrack = handleTrack;
+                        peerConnection.onicecandidate = event => {
+                            if (event.candidate) {
+                                log("Found candidate: " + event.candidate.type);
+                            }
+                            if (!event.candidate) {
+                                const answerPayload = JSON.stringify(peerConnection.localDescription);
+                                log("📝 MANUAL ANSWER GENERATED (Copy this):", true);
+                                log(answerPayload);
+                                document.getElementById('manual_input').value = answerPayload;
+                            }
+                        };
+                        
+                        await peerConnection.setRemoteDescription(remoteSdp);
+                        const answer = await peerConnection.createAnswer();
+                        await peerConnection.setLocalDescription(answer);
+                    }
+                } else if (remoteSdp.type === 'answer') {
+                    log("📝 Processing Manual Answer...");
+                    if (peerConnection) {
+                        await peerConnection.setRemoteDescription(remoteSdp);
+                        log("✅ Remote Description Set. Connection should open soon.", true);
+                    } else {
+                        log("❌ No active connection to set answer on.");
+                    }
+                }
+            } catch (e) {
+                log("❌ Invalid JSON: " + e);
+            }
+        }
+
+        async function sendToDongle(data) {
+            const encoder = new TextEncoder();
+            // BLE has a 512 byte limit usually, we need to chunk it in a real app.
+            // For this prototype, we assume a short SDP or mocked transfer.
+            await characteristic.writeValue(encoder.encode(data));
+            log("📡 Sent data to Dongle.");
+        }
+
+        async function scanForAnswer() {
+            if (!characteristic) return;
+            log("Reading from Dongle...");
+            try {
+                const value = await characteristic.readValue();
+                const decoder = new TextDecoder();
+                const str = decoder.decode(value);
+                log("Read: " + str.substring(0, 30) + "...");
+
+                try {
+                    const remoteSdp = JSON.parse(str);
+                    if (remoteSdp.type === 'answer' && peerConnection.signalingState !== 'stable') {
+                        log("✅ Found Answer! Setting Remote Description...");
+                        await peerConnection.setRemoteDescription(remoteSdp);
+                    } else if (remoteSdp.type === 'offer') {
+                        log("Found Offer. I am the Answerer.");
+                        // If we are not the initiator, we should accept this offer
+                        if (!peerConnection) {
+                            peerConnection = new RTCPeerConnection(config);
+                            const dataChannel = peerConnection.createDataChannel("cosmic-channel"); // For symmetry, though usually answerer listens
+                            peerConnection.ondatachannel = (event) => {
+                                setupDataChannel(event.channel);
+                            };
+                            peerConnection.onicecandidate = event => {
+                                if (!event.candidate) {
+                                    // Gathering done
+                                    const answerPayload = JSON.stringify(peerConnection.localDescription);
+                                    log("Generated Answer. Sending to Dongle...");
+                                    sendToDongle(answerPayload);
+                                }
+                            };
+                            
+                            await peerConnection.setRemoteDescription(remoteSdp);
+                            const answer = await peerConnection.createAnswer();
+                            await peerConnection.setLocalDescription(answer);
+                        }
+                    }
+                } catch (e) {
+                    log("Data is not valid JSON SDP.");
+                }
+            } catch (error) {
+                log("Read Error: " + error);
+            }
+        }
+
+        function handleBleData(event) {
+            const decoder = new TextDecoder();
+            const value = event.target.value;
+            const str = decoder.decode(value);
+            log("📩 Received from Dongle: " + str.substring(0, 50) + "...");
+            
+            try {
+                const data = JSON.parse(str);
+                if (data.type === 'answer' && peerConnection) {
+                    log("✅ Received Answer! Setting Remote Description...");
+                    peerConnection.setRemoteDescription(data);
+                }
+            } catch (e) {
+                // ignore
+            }
+        }
+
+        function setupDataChannel(channel) {
+            activeDataChannel = channel;
+            channel.onopen = () => {
+                SFX.connect(); // Play connection sound
+                log("🚀 COSMIC CHANNEL OPEN! Secure P2P Link Established.", true);
+                document.getElementById('chat-controls').style.display = 'block';
+            };
+            channel.onmessage = handleDataMessage;
+        }
+
+        function handleDataMessage(event) {
+            const data = event.data;
+            if (typeof data === 'string') {
+                // Text Message
+                if (data.startsWith('FILE:')) {
+                    // It's a file header: FILE:filename:size:type
+                    const parts = data.split(':');
+                    incomingFile = { name: parts[1], size: parseInt(parts[2]), type: parts[3], buffer: [] };
+                    log(`📥 Receiving file: ${incomingFile.name}...`, true);
+                } else {
+                    SFX.msg(); // Play message sound
+                    log("Remote: " + data, true);
+                }
+            } else {
+// ... existing code ...
+                // Binary Data (File Chunk)
+                if (incomingFile) {
+                    incomingFile.buffer.push(data);
+                    // Simple check: if we have enough bytes (approx) - in real app use byte counting
+                    const receivedSize = incomingFile.buffer.reduce((acc, val) => acc + val.byteLength, 0);
+                    if (receivedSize >= incomingFile.size) {
+                        const blob = new Blob(incomingFile.buffer, { type: incomingFile.type });
+                        const url = URL.createObjectURL(blob);
+                        log(`✅ File Received! <a href="${url}" download="${incomingFile.name}" style="color:#ff0">Download ${incomingFile.name}</a>`);
+                        incomingFile = null;
+                    }
+                }
+            }
+        }
+        
+        let incomingFile = null;
+
+        function sendMessage() {
+            const input = document.getElementById('msgInput');
+            const msg = input.value;
+            if (activeDataChannel && activeDataChannel.readyState === 'open') {
+                activeDataChannel.send(msg);
+                log("Me: " + msg);
+                input.value = '';
+            } else {
+                log("❌ Channel not open.");
+            }
+        }
+
+        async function sendFile() {
+            const fileInput = document.getElementById('fileInput');
+            const file = fileInput.files[0];
+            if (!file || !activeDataChannel) return;
+
+            log(`📤 Sending ${file.name} (${file.size} bytes)...`);
+            
+            // Send Header
+            activeDataChannel.send(`FILE:${file.name}:${file.size}:${file.type}`);
+            
+            // Send Chunks
+            const chunkSize = 16384; // 16KB chunks
+            const reader = new FileReader();
+            let offset = 0;
+            
+            reader.onload = e => {
+                activeDataChannel.send(e.target.result);
+                offset += e.target.result.byteLength;
+                if (offset < file.size) {
+                    readSlice(offset);
+                } else {
+                    log("✅ File Sent.");
+                }
+            };
+            
+            const readSlice = o => {
+                const slice = file.slice(offset, offset + chunkSize);
+                reader.readAsArrayBuffer(slice);
+            };
+            readSlice(0);
+        }
+
+        async function toggleVoice() {
+            const btn = document.getElementById('btn_voice');
+            if (localStream) {
+                // Stop Voice
+                localStream.getTracks().forEach(track => track.stop());
+                localStream = null;
+                btn.innerText = "🎤 Enable Voice (Click First)";
+                log("Voice stopped.");
+            } else {
+                // Start Voice
+                try {
+                    localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    btn.innerText = "🛑 Stop Voice";
+                    log("🎤 Voice enabled! Ready to connect.");
+                    
+                    // If already connected, add tracks now (Renegotiation needed in real app, but might work for simple cases)
+                    if (peerConnection) {
+                        localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
+                        log("⚠️ Voice added to existing connection. (Renegotiation may be required)");
+                    }
+                } catch (e) {
+                    log("❌ Mic Error: " + e);
+                }
+            }
+        }
+        
+        // Handle incoming audio tracks
+        function handleTrack(event) {
+            log("🎧 Incoming Audio Stream received!");
+            const remoteAudio = document.getElementById('remoteAudio');
+            remoteAudio.srcObject = event.streams[0];
+        }
+
+    </script>
+</body>
+</html>

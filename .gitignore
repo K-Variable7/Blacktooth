@@ -1,0 +1,24 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Python (Local Server)
+__pycache__/
+*.pyc
+
+# Firmware / PlatformIO / Arduino
+.pio/
+.pioenvs/
+.piolibdeps/
+*.elf
+*.bin
+*.hex
+build/
+dist/
+
+# Node/Web (If you add npm later)
+node_modules/
+npm-debug.log
